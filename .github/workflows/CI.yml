@@ -34,7 +34,8 @@ jobs:
   rust-quality:
     if: github.event_name != 'workflow_dispatch' || !inputs.performance_only
     name: Rust Quality
-    runs-on: ubuntu-latest
+    # setup-python has CPython 3.9 builds for Ubuntu 24.04, not 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -91,7 +92,8 @@ jobs:
 
   linux:
     if: github.event_name != 'workflow_dispatch' || !inputs.performance_only
-    runs-on: ubuntu-latest
+    # Keep the legacy i686 build on the previous host image without changing its wheel ABI.
+    runs-on: ${{ matrix.target == 'x86' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 45
     strategy:
       matrix:
@@ -204,9 +206,9 @@ jobs:
     strategy:
       matrix:
         platform:
-          - runner: macos-14
+          - runner: macos-15-intel
             target: x86_64
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -917,11 +919,15 @@ jobs:
   test:
     if: github.event_name != 'workflow_dispatch' || !inputs.performance_only
     name: Run Tests (Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       matrix:
-        python: ["3.9", "3.13"]
+        include:
+          - python: "3.9"
+            runner: ubuntu-24.04
+          - python: "3.13"
+            runner: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065

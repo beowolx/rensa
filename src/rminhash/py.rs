@@ -164,7 +164,7 @@ fn ascii_prefix_len(bytes: &[u8]) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn whitespace_len(bytes: &[u8]) -> usize {
+const fn whitespace_len(bytes: &[u8]) -> usize {
   match bytes {
     [b'\t'..=b'\r' | 0x1c..=b' ', ..] => 1,
     [0xc2, 0x85 | 0xa0, ..] => 2,
@@ -215,8 +215,9 @@ unsafe fn collect_words_avx2(
       ),
       _mm256_sub_epi8(v, _mm256_set1_epi8(28)),
     );
-    let ascii =
-      _mm256_movemask_epi8(_mm256_or_si256(is_09_0d, is_1c_20)) as u32;
+    let ascii = u32::from_ne_bytes(
+      _mm256_movemask_epi8(_mm256_or_si256(is_09_0d, is_1c_20)).to_ne_bytes(),
+    );
     let is_e1_e3 = _mm256_cmpeq_epi8(
       _mm256_min_epu8(
         _mm256_sub_epi8(v, _mm256_set1_epi8(-31)),
@@ -225,8 +226,10 @@ unsafe fn collect_words_avx2(
       _mm256_sub_epi8(v, _mm256_set1_epi8(-31)),
     );
     let is_c2 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(-62));
-    let mut mask =
-      ascii | (_mm256_movemask_epi8(_mm256_or_si256(is_e1_e3, is_c2)) as u32);
+    let mut mask = ascii
+      | u32::from_ne_bytes(
+        _mm256_movemask_epi8(_mm256_or_si256(is_e1_e3, is_c2)).to_ne_bytes(),
+      );
     while mask != 0 {
       let bit = mask & mask.wrapping_neg();
       let pos = base + mask.trailing_zeros() as usize;
@@ -356,6 +359,7 @@ impl RMinHashDigestMatrix {
   }
 
   /// Copy the row-major signatures to a native-endian uint32 byte buffer.
+  #[must_use]
   pub fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
     // SAFETY: u32 is an initialized primitive with no padding; the slice
     // stays borrowed and immutable while PyBytes copies it.
@@ -365,7 +369,7 @@ impl RMinHashDigestMatrix {
   /// Return only the requested digest rows, in order, preserving duplicates.
   ///
   /// # Errors
-  /// Raises IndexError if a requested index is outside the matrix.
+  /// Raises `IndexError` if a requested index is outside the matrix.
   pub fn rows_at(&self, indices: Vec<isize>) -> PyResult<Vec<Vec<u32>>> {
     indices
       .into_iter()
