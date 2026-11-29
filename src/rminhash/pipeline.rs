@@ -431,7 +431,10 @@ impl RMinHash {
     num_perm: usize,
     permutations: &[(u64, u64)],
     permutations_soa: &PermutationSoA,
-    document_hasher: fn(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
+    mut document_hasher: impl FnMut(
+      &Bound<'_, PyAny>,
+      &mut Vec<u64>,
+    ) -> PyResult<()>,
   ) -> PyResult<RMinHashDigestMatrix>
   where
     I: Iterator<Item = Bound<'py, PyAny>>,
@@ -621,7 +624,10 @@ impl RMinHash {
     num_perm: usize,
     permutations: &[(u64, u64)],
     permutations_soa: &PermutationSoA,
-    document_hasher: fn(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
+    mut document_hasher: impl FnMut(
+      &Bound<'_, PyAny>,
+      &mut Vec<u64>,
+    ) -> PyResult<()>,
   ) -> PyResult<RMinHashDigestMatrix> {
     Self::validate_num_perm(num_perm)?;
     let config = DigestBuildConfig::from_env();
@@ -698,7 +704,7 @@ impl RMinHash {
     token_sets: &Bound<'_, PyAny>,
     num_perm: usize,
     seed: u64,
-    document_hasher: fn(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
+    document_hasher: impl FnMut(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
   ) -> PyResult<RMinHashDigestMatrix> {
     let shared = crate::rminhash::shared_permutations(num_perm, seed);
     let permutations = shared.pairs;

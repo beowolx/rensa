@@ -7,10 +7,136 @@ use crate::rminhash::{
   RMinHash, RMinHashDigestMatrix, ReduceResult, DEFAULT_RHO_PROBES,
   HASH_BATCH_SIZE, PY_STATE_PREFIX,
 };
-use crate::utils::ratio_usize;
-use pyo3::exceptions::PyValueError;
+use crate::utils::{calculate_hash_fast, ratio_usize};
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyType};
+use pyo3::pybacked::PyBackedStr;
+use pyo3::types::{PyAny, PyBytes, PyString, PyType};
+use rayon::prelude::*;
+
+#[derive(Default)]
+struct TextShingler {
+  shingle: Vec<u8>,
+  words: Vec<(usize, usize, usize)>,
+}
+
+impl TextShingler {
+  fn hash(&mut self, text: &str, ngram_size: usize, hashes: &mut Vec<u64>) {
+    let Self { shingle, words } = self;
+    let bytes = text.as_bytes();
+    words.clear();
+    let mut previous_end = 0;
+    let mut abnormal_gaps = 0;
+    let mut push_word = |word: &[u8]| {
+      if !word.is_empty() {
+        let start = word.as_ptr() as usize - bytes.as_ptr() as usize;
+        let end = start + word.len();
+        if bytes[previous_end..start] != [b' '] {
+          abnormal_gaps += 1;
+        }
+        words.push((start, end, abnormal_gaps));
+        previous_end = end;
+      }
+    };
+    if text.is_ascii() {
+      bytes
+        .split(|byte| matches!(byte, b'\t'..=b'\r' | 0x1c..=b' '))
+        .for_each(&mut push_word);
+    } else {
+      // Python also considers U+001C..U+001F whitespace.
+      text
+        .split(|c: char| {
+          c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+        })
+        .for_each(|word| push_word(word.as_bytes()));
+    }
+    if words.is_empty() {
+      return;
+    }
+    let width = ngram_size.min(words.len());
+    hashes.reserve(words.len() - width + 1);
+    for window in words.windows(width) {
+      let (start, _, first_gap_count) = window[0];
+      let (_, end, last_gap_count) = window[width - 1];
+      if first_gap_count == last_gap_count {
+        hashes.push(calculate_hash_fast(&bytes[start..end]));
+      } else {
+        shingle.clear();
+        for (i, &(word_start, word_end, _)) in window.iter().enumerate() {
+          if i > 0 {
+            shingle.push(b' ');
+          }
+          shingle.extend_from_slice(&bytes[word_start..word_end]);
+        }
+        hashes.push(calculate_hash_fast(&shingle));
+      }
+    }
+  }
+}
+
+impl RMinHash {
+  fn build_parallel_text_matrix(
+    texts: &Bound<'_, PyAny>,
+    num_perm: usize,
+    seed: u64,
+    ngram_size: usize,
+  ) -> PyResult<RMinHashDigestMatrix> {
+    let config = crate::rminhash::DigestBuildConfig::from_env();
+    let shared = crate::rminhash::shared_permutations(num_perm, seed);
+    let mut matrix_data = Vec::new();
+    let mut batch: Vec<PyBackedStr> = Vec::with_capacity(config.doc_chunk_size);
+    let py = texts.py();
+    let mut flush = |batch: &mut Vec<PyBackedStr>| -> PyResult<()> {
+      if batch.is_empty() {
+        return Ok(());
+      }
+      let start = matrix_data.len();
+      let end = batch
+        .len()
+        .checked_mul(num_perm)
+        .and_then(|n| start.checked_add(n))
+        .ok_or_else(|| {
+          PyValueError::new_err("text digest matrix size overflow")
+        })?;
+      matrix_data.resize(end, u32::MAX);
+      // PyBackedStr keeps the immutable Unicode backing alive across detach.
+      py.detach(|| {
+        matrix_data[start..]
+          .par_chunks_mut(num_perm)
+          .zip(batch.par_iter())
+          .for_each_init(
+            || (TextShingler::default(), Vec::new()),
+            |(shingler, hashes), (row, text)| {
+              hashes.clear();
+              shingler.hash(text, ngram_size, hashes);
+              Self::apply_token_hashes_to_values(
+                row,
+                &shared.pairs,
+                &shared.soa,
+                hashes,
+              );
+            },
+          );
+      });
+      batch.clear();
+      Ok(())
+    };
+    Self::for_each_document(texts, |document| {
+      batch.push(document.extract::<PyBackedStr>()?);
+      if batch.len() == config.doc_chunk_size {
+        flush(&mut batch)?;
+      }
+      Ok(())
+    })?;
+    flush(&mut batch)?;
+    Ok(RMinHashDigestMatrix {
+      rows: matrix_data.len() / num_perm,
+      num_perm,
+      data: matrix_data,
+      rho_sidecar: None,
+    })
+  }
+}
 
 #[pymethods]
 impl RMinHashDigestMatrix {
@@ -35,6 +161,27 @@ impl RMinHashDigestMatrix {
       .data
       .chunks_exact(self.num_perm)
       .map(std::borrow::ToOwned::to_owned)
+      .collect()
+  }
+
+  /// Return only the requested digest rows, in order, preserving duplicates.
+  ///
+  /// # Errors
+  /// Raises IndexError if a requested index is outside the matrix.
+  pub fn rows_at(&self, indices: Vec<isize>) -> PyResult<Vec<Vec<u32>>> {
+    indices
+      .into_iter()
+      .map(|index| {
+        let row = usize::try_from(index)
+          .ok()
+          .filter(|&row| row < self.rows)
+          .ok_or_else(|| {
+            PyIndexError::new_err(format!(
+              "digest row index out of range: {index}"
+            ))
+          })?;
+        Ok(self.row(row).to_vec())
+      })
       .collect()
   }
 
@@ -206,6 +353,60 @@ impl RMinHash {
       num_perm,
       seed,
       extend_token_hashes_from_document,
+    )
+  }
+
+  /// Builds standard R-MinHash signatures directly from an iterable of texts.
+  ///
+  /// Split each text like Python's whitespace `str.split()` without lowercasing.
+  /// Hash each window of `ngram_size` words joined with a single ASCII space.
+  /// A non-empty text shorter than the window is one shingle; an empty or
+  /// whitespace-only text yields the empty signature.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if either size is zero or the input is not an iterable
+  /// of Unicode strings that can be encoded as UTF-8.
+  #[classmethod]
+  #[pyo3(signature = (texts, num_perm, seed, *, ngram_size=5))]
+  pub fn digest_matrix_from_texts(
+    _cls: &Bound<'_, PyType>,
+    texts: &Bound<'_, PyAny>,
+    num_perm: usize,
+    seed: u64,
+    ngram_size: usize,
+  ) -> PyResult<RMinHashDigestMatrix> {
+    Self::validate_num_perm(num_perm)?;
+    if ngram_size == 0 {
+      return Err(PyValueError::new_err("ngram_size must be positive"));
+    }
+    if texts.cast::<PyString>().is_ok() || texts.cast::<PyBytes>().is_ok() {
+      return Err(PyTypeError::new_err(
+        "texts must be an iterable of str, not a single text",
+      ));
+    }
+
+    let config = crate::rminhash::DigestBuildConfig::from_env();
+    if rayon::current_num_threads() > 1
+      && Self::token_sets_capacity(texts) >= config.doc_par_batch_size
+    {
+      return Self::build_parallel_text_matrix(
+        texts, num_perm, seed, ngram_size,
+      );
+    }
+    let mut shingler = TextShingler::default();
+    Self::build_digest_matrix_from_token_sets(
+      texts,
+      num_perm,
+      seed,
+      |document, hashes| {
+        shingler.hash(
+          document.cast::<PyString>()?.to_str()?,
+          ngram_size,
+          hashes,
+        );
+        Ok(())
+      },
     )
   }
 

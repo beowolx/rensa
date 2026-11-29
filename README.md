@@ -167,6 +167,34 @@ print(first.jaccard(second))
 Use `update(tokens)` to extend a sketch incrementally. `CMinHash` supports the
 same similarity interface.
 
+### Build signatures directly from text
+
+Use the standard full-set MinHash without creating shingle objects in Python:
+
+```python
+from rensa import RMinHash
+
+matrix = RMinHash.digest_matrix_from_texts(
+    ["the quick brown fox jumps over the lazy dog"],
+    num_perm=128,
+    seed=42,
+    ngram_size=5,
+)
+```
+
+This splits on whitespace like Python's `str.split()` and hashes overlapping
+word groups joined with one space. It preserves case and performs no text
+normalization. A shorter non-empty document is one shingle; an empty or
+whitespace-only document has no shingles. Use `digest_matrix_from_token_sets`
+instead if you already have tokens or need a different shingling rule. Large
+batches with a known size use the existing Rayon pool to shingle and sketch
+documents in parallel.
+
+A one-shot LSH band match is a candidate, not a verified similarity match.
+Check the actual similarity before dropping a near-duplicate if your pipeline
+requires a hard cutoff. Use `matrix.rows_at(candidate_indices)` to read just the
+signatures you need without copying the entire matrix into Python.
+
 ### Keep unique documents
 
 ```python
