@@ -1191,3 +1191,50 @@ def test_rminhash_text_matrix_preserves_order_across_batches():
     expected = RMinHash.digest_matrix_from_token_sets(prepared, 64, 19)
     actual = RMinHash.digest_matrix_from_texts(texts, 64, 19)
     assert actual.to_rows() == expected.to_rows()
+
+
+def test_text_matrix_native_lowercase_and_all_whitespace():
+    import random
+    from array import array
+
+    spaces = [chr(cp) for cp in range(0x110000) if chr(cp).isspace()]
+    rng = random.Random(19)
+    words = [
+        "ASCII", "ΟΣ", "Ο.Σ", "ÉCOLE", "FRANÇAIS", "STRAẞE",
+        "İ", "中字", "😀", "Ü", "ß", "x\x00y",
+    ]
+    # Vary separator offsets across vector boundaries, including multibyte
+    # UTF-8 characters which straddle the last byte of a SIMD block.
+    texts = [
+        space.join(["a" * i, "Ä", "B", "ΟΣ", "M", "İ", "CC"])
+        for space in spaces
+        for i in range(1, 65)
+    ]
+    texts += [
+        "".join(
+            rng.choice(words) + rng.choice(spaces) * rng.randrange(1, 4)
+            for _ in range(rng.randrange(12))
+        )
+        for _ in range(300)
+    ]
+    for ngram in (1, 2, 5, 28):
+        def shingles(text):
+            parts = text.lower().split()
+            if not parts:
+                return []
+            width = min(len(parts), ngram)
+            return [
+                " ".join(parts[i:i + width])
+                for i in range(len(parts) - width + 1)
+            ]
+
+        expected = RMinHash.digest_matrix_from_token_sets(
+            [shingles(doc) for doc in texts], 112, 42
+        ).to_rows()
+        result = RMinHash.digest_matrix_from_texts(
+            texts, 112, 42, ngram_size=ngram, lowercase=True
+        )
+        assert result.to_rows() == expected
+        assert array("I", result.to_bytes()).tolist() == [
+            value for row in expected for value in row
+        ]

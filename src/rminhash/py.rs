@@ -11,75 +11,255 @@ use crate::utils::{calculate_hash_fast, ratio_usize};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyAny, PyBytes, PyString, PyType};
+use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyType};
 use rayon::prelude::*;
 
 #[derive(Default)]
 struct TextShingler {
-  shingle: Vec<u8>,
-  words: Vec<(usize, usize, usize)>,
+  lower: String,
+  normalized: Vec<u8>,
+  words: Vec<(usize, usize)>,
 }
 
 impl TextShingler {
-  fn hash(&mut self, text: &str, ngram_size: usize, hashes: &mut Vec<u64>) {
-    let Self { shingle, words } = self;
+  fn hash(
+    &mut self,
+    text: &str,
+    ngram_size: usize,
+    lowercase: bool,
+    hashes: &mut Vec<u64>,
+  ) {
+    let Self {
+      lower,
+      normalized,
+      words,
+    } = self;
+    let text = if lowercase {
+      lower.clear();
+      if text.is_ascii() {
+        lower.push_str(text);
+        lower.make_ascii_lowercase();
+      } else if text.contains('Σ') {
+        lower.push_str(&text.to_lowercase());
+      } else {
+        // Work on entire ASCII runs at once; only decode UTF-8 characters
+        // where their Unicode lowercase mapping could differ.
+        let bytes = text.as_bytes();
+        let mut last = 0;
+        let mut next = 0;
+        while next < bytes.len() {
+          next += ascii_prefix_len(&bytes[next..]);
+          if next == bytes.len() {
+            break;
+          }
+          let c = text[next..].chars().next().expect("UTF-8 leading byte");
+          let mut mapped = c.to_lowercase();
+          let first = mapped.next().expect("nonempty lowercase mapping");
+          if first != c || mapped.len() != 0 {
+            let start = lower.len();
+            lower.push_str(&text[last..next]);
+            lower[start..].make_ascii_lowercase();
+            lower.push(first);
+            lower.extend(mapped);
+            last = next + c.len_utf8();
+          }
+          next += c.len_utf8();
+        }
+        let start = lower.len();
+        lower.push_str(&text[last..]);
+        lower[start..].make_ascii_lowercase();
+      }
+      lower.as_str()
+    } else {
+      text
+    };
     let bytes = text.as_bytes();
     words.clear();
-    let mut previous_end = 0;
-    let mut abnormal_gaps = 0;
-    let mut push_word = |word: &[u8]| {
-      if !word.is_empty() {
-        let start = word.as_ptr() as usize - bytes.as_ptr() as usize;
-        let end = start + word.len();
-        if bytes[previous_end..start] != [b' '] {
-          abnormal_gaps += 1;
-        }
-        words.push((start, end, abnormal_gaps));
-        previous_end = end;
+    let mut abnormal_gaps = false;
+    #[cfg(target_arch = "x86_64")]
+    let use_fast = bytes.len() >= 32 && std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_fast = false;
+    if use_fast {
+      #[cfg(target_arch = "x86_64")]
+      {
+        // SAFETY: checked AVX2 above; tokenizer reads only complete vectors.
+        abnormal_gaps = unsafe { collect_words_avx2(bytes, words) };
       }
-    };
-    if text.is_ascii() {
-      bytes
-        .split(|byte| matches!(byte, b'\t'..=b'\r' | 0x1c..=b' '))
-        .for_each(&mut push_word);
     } else {
-      // Python also considers U+001C..U+001F whitespace.
-      text
-        .split(|c: char| {
-          c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-        })
-        .for_each(|word| push_word(word.as_bytes()));
+      let mut previous_end = 0;
+      let mut push_word = |word: &[u8]| {
+        if !word.is_empty() {
+          let start = word.as_ptr() as usize - bytes.as_ptr() as usize;
+          let end = start + word.len();
+          if !abnormal_gaps && previous_end != 0 {
+            abnormal_gaps =
+              start != previous_end + 1 || bytes[previous_end] != b' ';
+          }
+          words.push((start, end));
+          previous_end = end;
+        }
+      };
+      if text.is_ascii() {
+        bytes
+          .split(|byte| matches!(byte, b'\t'..=b'\r' | 0x1c..=b' '))
+          .for_each(&mut push_word);
+      } else {
+        // Python also considers U+001C..U+001F whitespace.
+        text
+          .split(|c: char| {
+            c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+          })
+          .for_each(|word| push_word(word.as_bytes()));
+      }
     }
     if words.is_empty() {
       return;
     }
     let width = ngram_size.min(words.len());
     hashes.reserve(words.len() - width + 1);
-    for window in words.windows(width) {
-      let (start, _, first_gap_count) = window[0];
-      let (_, end, last_gap_count) = window[width - 1];
-      if first_gap_count == last_gap_count {
-        hashes.push(calculate_hash_fast(&bytes[start..end]));
-      } else {
-        shingle.clear();
-        for (i, &(word_start, word_end, _)) in window.iter().enumerate() {
-          if i > 0 {
-            shingle.push(b' ');
-          }
-          shingle.extend_from_slice(&bytes[word_start..word_end]);
+    if !abnormal_gaps || width == 1 {
+      for window in words.windows(width) {
+        hashes.push(calculate_hash_fast(
+          &bytes[window[0].0..window[width - 1].1],
+        ));
+      }
+    } else {
+      normalized.clear();
+      normalized.reserve(bytes.len());
+      for (start, end) in words.iter_mut() {
+        if !normalized.is_empty() {
+          normalized.push(b' ');
         }
-        hashes.push(calculate_hash_fast(&shingle));
+        let new_start = normalized.len();
+        normalized.extend_from_slice(&bytes[*start..*end]);
+        *start = new_start;
+        *end = normalized.len();
+      }
+      for window in words.windows(width) {
+        hashes.push(calculate_hash_fast(
+          &normalized[window[0].0..window[width - 1].1],
+        ));
       }
     }
   }
 }
 
+fn ascii_prefix_len(bytes: &[u8]) -> usize {
+  let mut chunks = bytes.chunks_exact(8);
+  for (i, chunk) in chunks.by_ref().enumerate() {
+    let bits =
+      u64::from_le_bytes(chunk.try_into().unwrap()) & 0x8080_8080_8080_8080;
+    if bits != 0 {
+      return i * 8 + bits.trailing_zeros() as usize / 8;
+    }
+  }
+  bytes.len() - chunks.remainder().len()
+    + chunks
+      .remainder()
+      .iter()
+      .take_while(|c| c.is_ascii())
+      .count()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn whitespace_len(bytes: &[u8]) -> usize {
+  match bytes {
+    [b'\t'..=b'\r' | 0x1c..=b' ', ..] => 1,
+    [0xc2, 0x85 | 0xa0, ..] => 2,
+    [0xe1, 0x9a, 0x80, ..]
+    | [0xe2, 0x80, 0x80..=0x8a | 0xa8 | 0xa9 | 0xaf, ..]
+    | [0xe2, 0x81, 0x9f, ..]
+    | [0xe3, 0x80, 0x80, ..] => 3,
+    _ => 0,
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn collect_words_avx2(
+  bytes: &[u8],
+  words: &mut Vec<(usize, usize)>,
+) -> bool {
+  use std::arch::x86_64::*;
+  let mut abnormal = false;
+  let mut start = 0;
+  let mut previous_end = 0;
+  let mut emit = |end, whitespace| {
+    if start < end {
+      if !abnormal && previous_end != 0 {
+        abnormal = start != previous_end + 1 || bytes[previous_end] != b' ';
+      }
+      words.push((start, end));
+      previous_end = end;
+    }
+    start = end + whitespace;
+  };
+  let mut chunks = bytes.chunks_exact(32);
+  let mut base = 0;
+  for chunk in chunks.by_ref() {
+    // SAFETY: chunk has 32 initialized readable bytes; load is unaligned.
+    let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+    let is_09_0d = _mm256_cmpeq_epi8(
+      _mm256_min_epu8(
+        _mm256_sub_epi8(v, _mm256_set1_epi8(9)),
+        _mm256_set1_epi8(4),
+      ),
+      _mm256_sub_epi8(v, _mm256_set1_epi8(9)),
+    );
+    let is_1c_20 = _mm256_cmpeq_epi8(
+      _mm256_min_epu8(
+        _mm256_sub_epi8(v, _mm256_set1_epi8(28)),
+        _mm256_set1_epi8(4),
+      ),
+      _mm256_sub_epi8(v, _mm256_set1_epi8(28)),
+    );
+    let ascii =
+      _mm256_movemask_epi8(_mm256_or_si256(is_09_0d, is_1c_20)) as u32;
+    let is_e1_e3 = _mm256_cmpeq_epi8(
+      _mm256_min_epu8(
+        _mm256_sub_epi8(v, _mm256_set1_epi8(-31)),
+        _mm256_set1_epi8(2),
+      ),
+      _mm256_sub_epi8(v, _mm256_set1_epi8(-31)),
+    );
+    let is_c2 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(-62));
+    let mut mask =
+      ascii | (_mm256_movemask_epi8(_mm256_or_si256(is_e1_e3, is_c2)) as u32);
+    while mask != 0 {
+      let bit = mask & mask.wrapping_neg();
+      let pos = base + mask.trailing_zeros() as usize;
+      let width = if (ascii & bit) != 0 {
+        1
+      } else {
+        whitespace_len(&bytes[pos..])
+      };
+      if width != 0 {
+        emit(pos, width);
+      }
+      mask ^= bit;
+    }
+    base += 32;
+  }
+  for offset in 0..chunks.remainder().len() {
+    let pos = base + offset;
+    let width = whitespace_len(&bytes[pos..]);
+    if width != 0 {
+      emit(pos, width);
+    }
+  }
+  emit(bytes.len(), 0);
+  abnormal
+}
+
 impl RMinHash {
-  fn build_parallel_text_matrix(
+  fn build_native_text_matrix(
     texts: &Bound<'_, PyAny>,
     num_perm: usize,
     seed: u64,
     ngram_size: usize,
+    lowercase: bool,
   ) -> PyResult<RMinHashDigestMatrix> {
     let config = crate::rminhash::DigestBuildConfig::from_env();
     let shared = crate::rminhash::shared_permutations(num_perm, seed);
@@ -101,22 +281,36 @@ impl RMinHash {
       matrix_data.resize(end, u32::MAX);
       // PyBackedStr keeps the immutable Unicode backing alive across detach.
       py.detach(|| {
-        matrix_data[start..]
-          .par_chunks_mut(num_perm)
-          .zip(batch.par_iter())
-          .for_each_init(
-            || (TextShingler::default(), Vec::new()),
-            |(shingler, hashes), (row, text)| {
-              hashes.clear();
-              shingler.hash(text, ngram_size, hashes);
-              Self::apply_token_hashes_to_values(
-                row,
-                &shared.pairs,
-                &shared.soa,
-                hashes,
-              );
-            },
-          );
+        let process =
+          |(shingler, hashes): &mut (TextShingler, Vec<u64>),
+           (row, text): (&mut [u32], &PyBackedStr)| {
+            hashes.clear();
+            shingler.hash(text, ngram_size, lowercase, hashes);
+            Self::apply_token_hashes_to_values(
+              row,
+              &shared.pairs,
+              &shared.soa,
+              hashes,
+            );
+          };
+        let use_parallel = batch.len()
+          >= config.doc_par_batch_size.min(config.doc_chunk_size)
+          && rayon::current_num_threads() > 1;
+        if use_parallel {
+          matrix_data[start..]
+            .par_chunks_mut(num_perm)
+            .zip(batch.par_iter())
+            .with_min_len(4)
+            .for_each_init(|| (TextShingler::default(), Vec::new()), process);
+        } else {
+          let mut state = (TextShingler::default(), Vec::new());
+          for pair in matrix_data[start..]
+            .chunks_exact_mut(num_perm)
+            .zip(batch.iter())
+          {
+            process(&mut state, pair);
+          }
+        }
       });
       batch.clear();
       Ok(())
@@ -155,15 +349,19 @@ impl RMinHashDigestMatrix {
     self.num_perm
   }
 
-  #[must_use]
-  pub fn to_rows(&self) -> Vec<Vec<u32>> {
-    self
-      .data
-      .chunks_exact(self.num_perm)
-      .map(std::borrow::ToOwned::to_owned)
-      .collect()
+  /// Copy the signatures into nested Python lists.
+  #[pyo3(name = "to_rows")]
+  fn py_to_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    PyList::new(py, self.data.chunks_exact(self.num_perm))
   }
 
+  /// Copy the row-major signatures to a native-endian uint32 byte buffer.
+  pub fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+    // SAFETY: u32 is an initialized primitive with no padding; the slice
+    // stays borrowed and immutable while PyBytes copies it.
+    let (_, bytes, _) = unsafe { self.data.align_to::<u8>() };
+    PyBytes::new(py, bytes)
+  }
   /// Return only the requested digest rows, in order, preserving duplicates.
   ///
   /// # Errors
@@ -231,6 +429,17 @@ impl RMinHashDigestMatrix {
       .filter(|&&count| usize::from(count) < sidecar.sparse_occupancy_threshold)
       .count();
     Some(ratio_usize(sparse_rows, sidecar.non_empty_counts.len()))
+  }
+}
+
+impl RMinHashDigestMatrix {
+  #[must_use]
+  pub fn to_rows(&self) -> Vec<Vec<u32>> {
+    self
+      .data
+      .chunks_exact(self.num_perm)
+      .map(<[u32]>::to_vec)
+      .collect()
   }
 }
 
@@ -358,7 +567,9 @@ impl RMinHash {
 
   /// Builds standard R-MinHash signatures directly from an iterable of texts.
   ///
-  /// Split each text like Python's whitespace `str.split()` without lowercasing.
+  /// Split each text like Python's whitespace `str.split()`. By default case
+  /// is unchanged; `lowercase=True` applies Rust's Unicode lowercase rules,
+  /// which can differ from a Python build using a different Unicode version.
   /// Hash each window of `ngram_size` words joined with a single ASCII space.
   /// A non-empty text shorter than the window is one shingle; an empty or
   /// whitespace-only text yields the empty signature.
@@ -368,13 +579,14 @@ impl RMinHash {
   /// Returns an error if either size is zero or the input is not an iterable
   /// of Unicode strings that can be encoded as UTF-8.
   #[classmethod]
-  #[pyo3(signature = (texts, num_perm, seed, *, ngram_size=5))]
+  #[pyo3(signature = (texts, num_perm, seed, *, ngram_size=5, lowercase=false))]
   pub fn digest_matrix_from_texts(
     _cls: &Bound<'_, PyType>,
     texts: &Bound<'_, PyAny>,
     num_perm: usize,
     seed: u64,
     ngram_size: usize,
+    lowercase: bool,
   ) -> PyResult<RMinHashDigestMatrix> {
     Self::validate_num_perm(num_perm)?;
     if ngram_size == 0 {
@@ -386,28 +598,7 @@ impl RMinHash {
       ));
     }
 
-    let config = crate::rminhash::DigestBuildConfig::from_env();
-    if rayon::current_num_threads() > 1
-      && Self::token_sets_capacity(texts) >= config.doc_par_batch_size
-    {
-      return Self::build_parallel_text_matrix(
-        texts, num_perm, seed, ngram_size,
-      );
-    }
-    let mut shingler = TextShingler::default();
-    Self::build_digest_matrix_from_token_sets(
-      texts,
-      num_perm,
-      seed,
-      |document, hashes| {
-        shingler.hash(
-          document.cast::<PyString>()?.to_str()?,
-          ngram_size,
-          hashes,
-        );
-        Ok(())
-      },
-    )
+    Self::build_native_text_matrix(texts, num_perm, seed, ngram_size, lowercase)
   }
 
   /// Computes a compact row-major matrix using the Rho multi-probe sketch.
