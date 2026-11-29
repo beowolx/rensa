@@ -74,10 +74,17 @@ impl TextShingler {
       text
     };
     let bytes = text.as_bytes();
+    // PyPy splits ASCII strings with a narrower whitespace table than its
+    // Unicode path: U+001C..U+001F are only separators on the latter.
+    let pypy_ascii_controls = cfg!(PyPy)
+      && text.is_ascii()
+      && bytes.iter().any(|b| matches!(b, 0x1c..=0x1f));
     words.clear();
     let mut abnormal_gaps = false;
     #[cfg(target_arch = "x86_64")]
-    let use_fast = bytes.len() >= 32 && std::is_x86_feature_detected!("avx2");
+    let use_fast = !pypy_ascii_controls
+      && bytes.len() >= 32
+      && std::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
     let use_fast = false;
     if use_fast {
@@ -102,7 +109,10 @@ impl TextShingler {
       };
       if text.is_ascii() {
         bytes
-          .split(|byte| matches!(byte, b'\t'..=b'\r' | 0x1c..=b' '))
+          .split(|byte| {
+            matches!(byte, b'\t'..=b'\r' | b' ')
+              || (!pypy_ascii_controls && matches!(byte, 0x1c..=0x1f))
+          })
           .for_each(&mut push_word);
       } else {
         // Python also considers U+001C..U+001F whitespace.

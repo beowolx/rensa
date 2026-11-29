@@ -1148,6 +1148,8 @@ def test_rminhash_text_matrix_matches_prepared_shingles(ngram_size, batch_type):
         "the quick brown fox jumps over the lazy dog",
         "Éléphant\u00a0東京\u0085fox\u2003café\u2028🦀\u001cend",
         "a\x00b\v\fc\x1fd\x1ee\x1df g h i",
+        "a\x1cb c " * 8,
+        "a\x1cb c " * 8 + "café",
     ]
     prepared = []
     for text in texts:
