@@ -1,3 +1,4 @@
+import gc
 import os
 import subprocess
 import sys
@@ -55,7 +56,8 @@ def test_sampled_token_list_resize_during_buffer_callback(monkeypatch, phase):
 
 
 @pytest.mark.parametrize("phase", ["acquire", "release"])
-def test_rho_fallback_outer_list_resize(phase):
+@pytest.mark.parametrize("rows", [2, 32])
+def test_rho_fallback_outer_list_resize(phase, rows):
     script = f"""
 from rensa import RMinHash
 class Exporter:
@@ -66,7 +68,7 @@ class Exporter:
     def __release_buffer__(self, view):
         if {phase!r} == 'release':
             corpus.clear()
-corpus = [[b'first']] + [[Exporter()] for _ in range(31)]
+corpus = [[b'first']] + [[Exporter()] for _ in range({rows - 1})]
 try:
     RMinHash.digest_matrix_from_token_sets_rho(corpus, 16, 42)
 except IndexError:
@@ -102,8 +104,32 @@ def test_buffer_destructor_resize_after_callback(minhash, phase):
             tokens.clear()
 
     tokens.extend([Exporter(), b"last"])
-    with pytest.raises(RuntimeError, match="token list changed size"):
-        minhash(num_perm=16, seed=42).update(tokens)
+    result = minhash(num_perm=16, seed=42)
+    if sys.implementation.name == "pypy":
+        # Unlike CPython's reference counting, PyPy can defer __del__ until a
+        # later collection. Verify that the synchronous callback still hashes
+        # the original exporter, then exercise the deferred destructor.
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            result.update(tokens)
+            assert not released
+            expected = minhash(num_perm=16, seed=42)
+            expected.update([b"token", b"last"])
+            assert result.digest() == expected.digest()
+        finally:
+            if enabled:
+                gc.enable()
+        # cpyext can release its last bridge reference during the first
+        # collection; subsequent collection must actually finalize it.
+        for _ in range(4):
+            gc.collect()
+            if released:
+                break
+        assert not tokens
+    else:
+        with pytest.raises(RuntimeError, match="token list changed size"):
+            result.update(tokens)
     assert released == [True]
 
 

@@ -10,6 +10,8 @@ mod prehashed;
 mod ptr_hash;
 mod unicode_fast;
 
+#[cfg(PyPy)]
+pub use buffer::with_pypy_buffer_view;
 pub use unicode_fast::{compact_ascii_bytes, init as init_unicode_fast_path};
 
 const TOKEN_TYPE_ERROR: &str =
@@ -53,16 +55,9 @@ pub fn hash_single_bufferlike(
     if ffi::PyByteArray_Check(object_ptr) != 0 {
       return ptr_hash::hash_bytearray_ptr(items.py(), object_ptr).map(Some);
     }
-    if ffi::PyMemoryView_Check(object_ptr) != 0 {
-      return buffer::hash_buffer_like(items).map(Some);
-    }
   }
 
-  if buffer::has_buffer_protocol(items) {
-    return buffer::hash_buffer_like(items).map(Some);
-  }
-
-  Ok(None)
+  buffer::try_hash_buffer_like(items)
 }
 
 /// Visits token hashes from one Python document input.

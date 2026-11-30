@@ -77,6 +77,161 @@ pub(super) unsafe fn apply_hash_batch_to_values_avx512(
   }
 }
 
+/// Reduces a 128-hash tile for all fallback coordinates, loading that tile
+/// once for the row rather than reloading it for every affine permutation.
+#[cfg(target_arch = "x86_64")]
+unsafe fn apply_resident_fallback(
+  hash_values: &mut [u32],
+  permutations: &[(u64, u64)],
+  hashes: &[u64; 128],
+) {
+  let count = hash_values.len().min(permutations.len()) / 16;
+  if count == 0 {
+    return;
+  }
+  macro_rules! step {
+    ($input:literal, $temp:literal, $min:literal) => {
+      concat!(
+        "vpmullq zmm",
+        stringify!($temp),
+        ", zmm",
+        stringify!($input),
+        ", zmm0\n",
+        "vpaddq zmm",
+        stringify!($temp),
+        ", zmm",
+        stringify!($temp),
+        ", zmm1\n",
+        "vpminuq zmm",
+        stringify!($min),
+        ", zmm",
+        stringify!($min),
+        ", zmm",
+        stringify!($temp),
+      )
+    };
+  }
+  // SAFETY: the caller proves AVX-512F/DQ. The fixed tile contains all 16
+  // vectors. Each iteration consumes one 16-coordinate block fitting
+  // both slices. The mask is 16 bits, so every selected lane exists.
+  // The top two bits encode fallback; the low 30 bits retain the high
+  // 30 bits of the full affine value. Minima commute with that truncation.
+  unsafe {
+    core::arch::asm!(
+      "vmovdqu64 zmm10, [{hashes} + 0]",
+      "vmovdqu64 zmm11, [{hashes} + 64]",
+      "vmovdqu64 zmm12, [{hashes} + 128]",
+      "vmovdqu64 zmm13, [{hashes} + 192]",
+      "vmovdqu64 zmm14, [{hashes} + 256]",
+      "vmovdqu64 zmm15, [{hashes} + 320]",
+      "vmovdqu64 zmm16, [{hashes} + 384]",
+      "vmovdqu64 zmm17, [{hashes} + 448]",
+      "vmovdqu64 zmm18, [{hashes} + 512]",
+      "vmovdqu64 zmm19, [{hashes} + 576]",
+      "vmovdqu64 zmm20, [{hashes} + 640]",
+      "vmovdqu64 zmm21, [{hashes} + 704]",
+      "vmovdqu64 zmm22, [{hashes} + 768]",
+      "vmovdqu64 zmm23, [{hashes} + 832]",
+      "vmovdqu64 zmm24, [{hashes} + 896]",
+      "vmovdqu64 zmm25, [{hashes} + 960]",
+      "mov {rank:e}, 0xc0000000",
+      "vpbroadcastd zmm26, {rank:e}",
+      "2:",
+      "vmovdqu32 zmm27, [{out}]",
+      "vpcmpud k1, zmm27, zmm26, 5",
+      "kmovw {mask:e}, k1",
+      "test {mask:e}, {mask:e}",
+      "jz 3f",
+      "4:",
+      "bsf {lane:e}, {mask:e}",
+      "mov {rank:e}, [{out} + {lane} * 4]",
+      "shl {lane}, 4",
+      "vpbroadcastq zmm0, [{coeff} + {lane}]",
+      "vpbroadcastq zmm1, [{coeff} + {lane} + 8]",
+      "vpternlogq zmm2, zmm2, zmm2, 0xff",
+      "vmovdqa64 zmm3, zmm2",
+      "vmovdqa64 zmm4, zmm2",
+      "vmovdqa64 zmm5, zmm2",
+      step!(10, 6, 2),
+      step!(11, 7, 3),
+      step!(12, 8, 4),
+      step!(13, 9, 5),
+      step!(14, 6, 2),
+      step!(15, 7, 3),
+      step!(16, 8, 4),
+      step!(17, 9, 5),
+      step!(18, 6, 2),
+      step!(19, 7, 3),
+      step!(20, 8, 4),
+      step!(21, 9, 5),
+      step!(22, 6, 2),
+      step!(23, 7, 3),
+      step!(24, 8, 4),
+      step!(25, 9, 5),
+      "vpminuq zmm2, zmm2, zmm3",
+      "vpminuq zmm4, zmm4, zmm5",
+      "vpminuq zmm2, zmm2, zmm4",
+      "vshufi64x2 zmm3, zmm2, zmm2, 0x4e",
+      "vpminuq zmm2, zmm2, zmm3",
+      "vshufi64x2 zmm3, zmm2, zmm2, 0xb1",
+      "vpminuq zmm2, zmm2, zmm3",
+      "vpshufd zmm3, zmm2, 0x4e",
+      "vpminuq zmm2, zmm2, zmm3",
+      "vpsrlq zmm2, zmm2, 34",
+      "vmovd {new:e}, xmm2",
+      "or {new:e}, 0xc0000000",
+      "cmp {new:e}, {rank:e}",
+      "jae 5f",
+      "shr {lane}, 4",
+      "mov [{out} + {lane} * 4], {new:e}",
+      "5:",
+      "lea {lane:e}, [{mask} - 1]",
+      "and {mask:e}, {lane:e}",
+      "jnz 4b",
+      "3:",
+      "add {coeff}, 256",
+      "add {out}, 64",
+      "dec {count}",
+      "jnz 2b",
+      hashes = in(reg) hashes.as_ptr(),
+      coeff = inout(reg) permutations.as_ptr() => _,
+      out = inout(reg) hash_values.as_mut_ptr() => _,
+      count = inout(reg) count => _,
+      rank = lateout(reg) _, new = lateout(reg) _, mask = lateout(reg) _, lane = lateout(reg) _,
+      out("zmm0") _,
+      out("zmm1") _,
+      out("zmm2") _,
+      out("zmm3") _,
+      out("zmm4") _,
+      out("zmm5") _,
+      out("zmm6") _,
+      out("zmm7") _,
+      out("zmm8") _,
+      out("zmm9") _,
+      out("zmm10") _,
+      out("zmm11") _,
+      out("zmm12") _,
+      out("zmm13") _,
+      out("zmm14") _,
+      out("zmm15") _,
+      out("zmm16") _,
+      out("zmm17") _,
+      out("zmm18") _,
+      out("zmm19") _,
+      out("zmm20") _,
+      out("zmm21") _,
+      out("zmm22") _,
+      out("zmm23") _,
+      out("zmm24") _,
+      out("zmm25") _,
+      out("zmm26") _,
+      out("zmm27") _,
+      out("k1") _,
+      options(nostack),
+    );
+  }
+}
+
 /// Updates only fallback coordinates, mixing eight tokens per vector.
 ///
 /// # Safety
@@ -88,10 +243,25 @@ pub(super) unsafe fn apply_bucket_fallback_avx512(
   rank_bits: u32,
 ) {
   debug_assert!((1..32).contains(&rank_bits));
+  #[cfg(target_arch = "x86_64")]
+  let hashes = if rank_bits == 2
+    && hash_values.len().min(permutations.len()) % 16 == 0
+    && (128..160).contains(&hashes.len())
+  {
+    let (tile, tail) = hashes.split_first_chunk::<128>().unwrap();
+    // SAFETY: this entry point already requires AVX-512F/DQ.
+    unsafe { apply_resident_fallback(hash_values, permutations, tile) };
+    if tail.is_empty() {
+      return;
+    }
+    tail
+  } else {
+    hashes
+  };
   let fallback = u32::MAX << (32 - rank_bits);
   let discarded = (1 << rank_bits) - 1;
-  let blocks = hashes.len() / 8;
-  let tail = &hashes[blocks * 8..];
+  let blocks = hashes.len() / 32;
+  let tail = &hashes[blocks * 32..];
 
   for (value, (a, b)) in hash_values.iter_mut().zip(permutations) {
     if *value < fallback {
@@ -100,9 +270,11 @@ pub(super) unsafe fn apply_bucket_fallback_avx512(
     // Recover the greatest raw rank represented by the stored fraction.
     let mut minimum = (*value << rank_bits) | discarded;
     if blocks != 0 {
+      // Minimize the whole affine value and truncate once, after reduction.
+      let initial = (u64::from(minimum) << 32) | u64::from(u32::MAX);
       // SAFETY: the caller proves AVX-512F/DQ support. Broadcasts read the
-      // initialized a/b scalars and four-byte minimum. The token loop reads
-      // blocks * 8 initialized hashes. The final store writes only minimum.
+      // initialized a/b scalars and eight-byte initial bound. The token loop reads
+      // blocks * 32 initialized hashes. The final store writes only minimum.
       // All modified registers are declared, including flags via omission
       // of preserves_flags. No target_feature or AVX-512 intrinsics are
       // needed, retaining Rust 1.83 compatibility.
@@ -110,17 +282,29 @@ pub(super) unsafe fn apply_bucket_fallback_avx512(
         core::arch::asm!(
           "vpbroadcastq zmm0, [{a}]",
           "vpbroadcastq zmm1, [{b}]",
-          "vpbroadcastd zmm2, [{minimum}]",
-          "vpsrlq zmm2, zmm2, 32",
+          "vpbroadcastq zmm2, [{initial}]",
+          "vmovdqa64 zmm4, zmm2",
           "2:",
           "vmovdqu64 zmm3, [{cursor}]",
+          "vmovdqu64 zmm5, [{cursor} + 64]",
+          "vmovdqu64 zmm6, [{cursor} + 128]",
+          "vmovdqu64 zmm7, [{cursor} + 192]",
           "vpmullq zmm3, zmm3, zmm0",
+          "vpmullq zmm5, zmm5, zmm0",
+          "vpmullq zmm6, zmm6, zmm0",
+          "vpmullq zmm7, zmm7, zmm0",
           "vpaddq zmm3, zmm3, zmm1",
-          "vpsrlq zmm3, zmm3, 32",
+          "vpaddq zmm5, zmm5, zmm1",
+          "vpaddq zmm6, zmm6, zmm1",
+          "vpaddq zmm7, zmm7, zmm1",
           "vpminuq zmm2, zmm2, zmm3",
-          "add {cursor}, 64",
+          "vpminuq zmm4, zmm4, zmm5",
+          "vpminuq zmm2, zmm2, zmm6",
+          "vpminuq zmm4, zmm4, zmm7",
+          "add {cursor}, 256",
           "dec {count}",
           "jnz 2b",
+          "vpminuq zmm2, zmm2, zmm4",
           // Reduce all eight u64 lanes: halves, 128-bit pairs, then neighbors.
           "vshufi64x2 zmm3, zmm2, zmm2, 0x4e",
           "vpminuq zmm2, zmm2, zmm3",
@@ -128,9 +312,11 @@ pub(super) unsafe fn apply_bucket_fallback_avx512(
           "vpminuq zmm2, zmm2, zmm3",
           "vpshufd zmm3, zmm2, 0x4e",
           "vpminuq zmm2, zmm2, zmm3",
+          "vpsrlq zmm2, zmm2, 32",
           "vmovd [{minimum}], xmm2",
           a = in(reg) a,
           b = in(reg) b,
+          initial = in(reg) &raw const initial,
           minimum = in(reg) &raw mut minimum,
           cursor = inout(reg) hashes.as_ptr() => _,
           count = inout(reg) blocks => _,
@@ -138,6 +324,7 @@ pub(super) unsafe fn apply_bucket_fallback_avx512(
           out("zmm1") _,
           out("zmm2") _,
           out("zmm3") _,
+          out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
           options(nostack),
         );
       }
@@ -284,7 +471,9 @@ mod tests {
           }
         })
         .collect();
-      for hash_len in [0, 1, 7, 8, 9, 31, 32, 33, 39, 40, 127, 128, 129] {
+      for hash_len in
+        [0, 1, 7, 8, 9, 31, 32, 33, 39, 40, 127, 128, 129, 159, 160]
+      {
         let hashes: Vec<_> = (0..hash_len)
           .map(|lane| {
             if lane < edges.len() {

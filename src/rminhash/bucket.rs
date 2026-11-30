@@ -31,6 +31,15 @@ pub(super) trait HashValue {
   where
     Self: Sized;
 
+  #[cfg(target_arch = "x86_64")]
+  fn mix_block(
+    values: &[Self; 128],
+    mixer: crate::simd::dispatch::Avx512Mixer,
+    seed: u64,
+    out: &mut [u64; 128],
+  ) where
+    Self: Sized;
+
   #[cfg(target_arch = "x86")]
   fn mix_chunk_below(
     values: &[Self; 8],
@@ -68,6 +77,17 @@ impl HashValue for u64 {
     seed: u64,
   ) -> [u64; 8] {
     mixer.mix(values, seed)
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[inline]
+  fn mix_block(
+    values: &[Self; 128],
+    mixer: crate::simd::dispatch::Avx512Mixer,
+    seed: u64,
+    out: &mut [u64; 128],
+  ) {
+    mixer.mix_block(values, seed, out);
   }
 
   #[cfg(target_arch = "x86")]
@@ -111,6 +131,17 @@ impl HashValue for ReadOnlyCell<u64> {
     mixer.mix_cells(values, seed)
   }
 
+  #[cfg(target_arch = "x86_64")]
+  #[inline]
+  fn mix_block(
+    values: &[Self; 128],
+    mixer: crate::simd::dispatch::Avx512Mixer,
+    seed: u64,
+    out: &mut [u64; 128],
+  ) {
+    mixer.mix_cells_block(values, seed, out);
+  }
+
   #[cfg(target_arch = "x86")]
   #[inline]
   fn mix_chunk_below(
@@ -145,6 +176,12 @@ fn for_each_mixed<H: HashValue>(
   #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
   if hashes.len() >= 8 {
     if let Some(mixer) = crate::simd::dispatch::Avx512Mixer::detect() {
+      #[cfg(target_arch = "x86_64")]
+      let hashes = if hashes.len() >= 128 {
+        for_each_bulk_mixed(hashes, mixer, seed, &mut visit)
+      } else {
+        hashes
+      };
       let mut chunks = hashes.chunks_exact(8);
       for chunk in chunks.by_ref() {
         if let Some(values) = chunk.first_chunk::<8>() {
@@ -160,6 +197,30 @@ fn for_each_mixed<H: HashValue>(
     }
   }
   for_each_mixed_scalar(hashes, seed, &mut visit);
+}
+
+// Keep the 1 KiB scratch tile off the short-row path.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn for_each_bulk_mixed<H: HashValue>(
+  hashes: &[H],
+  mixer: crate::simd::dispatch::Avx512Mixer,
+  seed: u64,
+  mut visit: impl FnMut(u64),
+) -> &[H] {
+  // Amortize SplitMix broadcasts across sixteen vectors before the scalar
+  // scatter, which must preserve repeated bucket indices.
+  let mut blocks = hashes.chunks_exact(128);
+  let mut lane_values = [0; 128];
+  for block in blocks.by_ref() {
+    if let Some(block) = block.first_chunk::<128>() {
+      H::mix_block(block, mixer, seed, &mut lane_values);
+      for &value in &lane_values {
+        visit(value);
+      }
+    }
+  }
+  blocks.remainder()
 }
 
 #[inline]
@@ -257,6 +318,43 @@ pub(super) fn apply<H: HashValue>(
   hashes: &[H],
 ) {
   let len = hash_values.len().min(permutations.len());
+  // For long dense rows, re-evaluate the rank bound at growing checkpoints.
+  // Once every coordinate has a round-zero rank, later rounds cannot win.
+  #[cfg(target_arch = "x86_64")]
+  if hashes.len() >= 1 << 20
+    && len.is_power_of_two()
+    && u32::try_from(len).is_ok()
+    && hashes.len() / len >= 64
+  {
+    if let Some(mixer) = crate::simd::dispatch::Avx512Mixer::detect() {
+      // The 64-tokens-per-coordinate and million-token guards ensure this
+      // prefix fits. A target of 32 tokens per bucket normally fills round zero.
+      let mut end = (len * 32).max(1024);
+      let seed = permutations[0].1 ^ BUCKET_DOMAIN;
+      let shift = 32 - len.trailing_zeros();
+      apply_unfiltered(hash_values, permutations, soa, &hashes[..end]);
+      let values = &mut hash_values[..len];
+      while end < hashes.len() {
+        let bound = values.iter().copied().max().unwrap_or(u32::MAX);
+        if bound >= 1 << FRACTION_BITS {
+          // Sparse or repeated inputs may not occupy every round-zero bucket.
+          break;
+        }
+        let next = end.saturating_mul(2).min(hashes.len());
+        let input = &hashes[end..next];
+        let done = H::apply_below(input, mixer, seed, bound, values);
+        for_each_mixed_below(&input[done..], seed, bound, |mixed| {
+          #[allow(clippy::cast_possible_truncation)]
+          let bucket = (u64::from(mixed as u32) >> shift) as usize;
+          let rank = (mixed >> (32 + RANK_BITS)) as u32;
+          values[bucket] = values[bucket].min(rank);
+        });
+        end = next;
+      }
+      apply_unfiltered(hash_values, permutations, soa, &hashes[end..]);
+      return;
+    }
+  }
   #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
   let early_filter = false;
   #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -385,18 +483,18 @@ fn apply_unfiltered<H: HashValue>(
         let prefix_len = hashes.len().min(len.saturating_mul(8).max(1024));
         let (initial, remaining) = hashes.split_at(prefix_len);
         for_each_mixed(initial, stage_seed, |mixed| update(mixed, false));
-        // Long conditional spans favor scalar mixing over transferring each
-        // vector batch back to scalar bucket updates. Keep dense fills and
-        // rank-filtered spans on their existing paths.
-        if cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-          && remaining.len() >= 16_384
-        {
+        // The 64-bit AVX-512 mixer now amortizes vector setup over the bulk
+        // span. Keep the scalar long-span choice on 32-bit x86.
+        #[cfg(target_arch = "x86")]
+        if remaining.len() >= 16_384 {
           for_each_mixed_scalar(remaining, stage_seed, |mixed| {
             update(mixed, true);
           });
         } else {
           for_each_mixed(remaining, stage_seed, |mixed| update(mixed, true));
         }
+        #[cfg(not(target_arch = "x86"))]
+        for_each_mixed(remaining, stage_seed, |mixed| update(mixed, true));
       } else {
         for_each_mixed(hashes, stage_seed, |mixed| {
           let bucket = bucket_index(mixed, count);
@@ -459,7 +557,28 @@ fn apply_unfiltered<H: HashValue>(
       heap = vec![0; hashes.len()];
       &mut heap
     };
-    for (value, hash) in mixed.iter_mut().zip(hashes) {
+    #[cfg(target_arch = "x86_64")]
+    let (output_tail, input_tail) = if hashes.len() >= 128 {
+      if let Some(mixer) = crate::simd::dispatch::Avx512Mixer::detect() {
+        let mut source = hashes.chunks_exact(128);
+        let mut destination = mixed.chunks_exact_mut(128);
+        for (src, dst) in source.by_ref().zip(destination.by_ref()) {
+          if let (Some(src), Some(dst)) =
+            (src.first_chunk(), dst.first_chunk_mut())
+          {
+            H::mix_block(src, mixer, fallback_seed, dst);
+          }
+        }
+        (destination.into_remainder(), source.remainder())
+      } else {
+        (&mut *mixed, hashes)
+      }
+    } else {
+      (&mut *mixed, hashes)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (output_tail, input_tail) = (&mut *mixed, hashes);
+    for (value, hash) in output_tail.iter_mut().zip(input_tail) {
       *value = splitmix64(hash.value() ^ fallback_seed);
     }
     mixed

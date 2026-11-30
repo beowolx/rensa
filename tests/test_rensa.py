@@ -252,6 +252,23 @@ def test_rminhash_batch_builders_match_single_document_path():
     assert digest_matrix.to_rows() == scalar_digests
 
 
+def test_digest_matrix_rows_at_is_selective_ordered_and_checked():
+    matrix = RMinHash.digest_matrix_from_token_sets(
+        [["alpha"], ["beta"], ["gamma"]], num_perm=32, seed=123
+    )
+    first, _, last = matrix.to_rows()
+    assert matrix.rows_at([2, 0, 2]) == [last, first, last]
+    assert matrix.rows_at([]) == []
+    for index in (-1, matrix.len()):
+        with pytest.raises(IndexError, match="digest row index out of range"):
+            matrix.rows_at([0, index])
+
+    empty = RMinHash.digest_matrix_from_token_sets([], num_perm=32, seed=123)
+    assert empty.rows_at([]) == []
+    with pytest.raises(IndexError):
+        empty.rows_at([0])
+
+
 def test_rminhash_expert_batch_apis_match_default_digest_path():
     token_sets = [
         ["alpha", "beta", "gamma"],
@@ -1121,3 +1138,105 @@ def test_rminhashlsh_is_similar():
     jaccard_value = m1.jaccard(m2)
     assert lsh.is_similar(m1, m2) == (
         jaccard_value >= 0.8), "Check LSH threshold vs real jaccard"
+
+
+@pytest.mark.parametrize("ngram_size", [1, 2, 5, 64])
+@pytest.mark.parametrize("batch_type", [list, tuple, iter])
+def test_rminhash_text_matrix_matches_prepared_shingles(ngram_size, batch_type):
+    texts = [
+        "", " \t\n", "One", "two  WORDS",
+        "the quick brown fox jumps over the lazy dog",
+        "Éléphant\u00a0東京\u0085fox\u2003café\u2028🦀\u001cend",
+        "a\x00b\v\fc\x1fd\x1ee\x1df g h i",
+        "a\x1cb c " * 8,
+        "a\x1cb c " * 8 + "café",
+    ]
+    prepared = []
+    for text in texts:
+        words = text.split()
+        width = min(len(words), ngram_size)
+        prepared.append(
+            [" ".join(words[i:i + width]) for i in range(len(words) - width + 1)]
+            if width else []
+        )
+    expected = RMinHash.digest_matrix_from_token_sets(prepared, 128, 42)
+    actual = RMinHash.digest_matrix_from_texts(
+        batch_type(texts), 128, 42, ngram_size=ngram_size
+    )
+    assert actual.to_rows() == expected.to_rows()
+
+
+def test_rminhash_text_matrix_validation_and_default():
+    with pytest.raises(ValueError, match="ngram_size"):
+        RMinHash.digest_matrix_from_texts([], 128, 42, ngram_size=0)
+    with pytest.raises(ValueError, match="num_perm"):
+        RMinHash.digest_matrix_from_texts([], 0, 42)
+    for invalid in ("document", b"document", [b"document"], [None]):
+        with pytest.raises(TypeError):
+            RMinHash.digest_matrix_from_texts(invalid, 128, 42)
+    assert RMinHash.digest_matrix_from_texts([], 128, 42).is_empty()
+    expected = RMinHash.digest_matrix_from_token_sets([["a b c d e", "b c d e f"]], 128, 42)
+    assert RMinHash.digest_matrix_from_texts(["a b c d e f"], 128, 42).to_rows() == expected.to_rows()
+
+
+def test_rminhash_text_matrix_preserves_order_across_batches():
+    texts = [
+        f"Document {i}\u00a0has\tUnicode and three more words"
+        if i % 3 else f"tiny {i}"
+        for i in range(4105)
+    ]
+    prepared = []
+    for text in texts:
+        words = text.split()
+        width = min(len(words), 5)
+        prepared.append([" ".join(words[j:j + width]) for j in range(len(words) - width + 1)])
+    expected = RMinHash.digest_matrix_from_token_sets(prepared, 64, 19)
+    actual = RMinHash.digest_matrix_from_texts(texts, 64, 19)
+    assert actual.to_rows() == expected.to_rows()
+
+
+def test_text_matrix_native_lowercase_and_all_whitespace():
+    import random
+    from array import array
+
+    spaces = [chr(cp) for cp in range(0x110000) if chr(cp).isspace()]
+    rng = random.Random(19)
+    words = [
+        "ASCII", "ΟΣ", "Ο.Σ", "ÉCOLE", "FRANÇAIS", "STRAẞE",
+        "İ", "中字", "😀", "Ü", "ß", "x\x00y",
+    ]
+    # Vary separator offsets across vector boundaries, including multibyte
+    # UTF-8 characters which straddle the last byte of a SIMD block.
+    texts = [
+        space.join(["a" * i, "Ä", "B", "ΟΣ", "M", "İ", "CC"])
+        for space in spaces
+        for i in range(1, 65)
+    ]
+    texts += [
+        "".join(
+            rng.choice(words) + rng.choice(spaces) * rng.randrange(1, 4)
+            for _ in range(rng.randrange(12))
+        )
+        for _ in range(300)
+    ]
+    for ngram in (1, 2, 5, 28):
+        def shingles(text):
+            parts = text.lower().split()
+            if not parts:
+                return []
+            width = min(len(parts), ngram)
+            return [
+                " ".join(parts[i:i + width])
+                for i in range(len(parts) - width + 1)
+            ]
+
+        expected = RMinHash.digest_matrix_from_token_sets(
+            [shingles(doc) for doc in texts], 112, 42
+        ).to_rows()
+        result = RMinHash.digest_matrix_from_texts(
+            texts, 112, 42, ngram_size=ngram, lowercase=True
+        )
+        assert result.to_rows() == expected
+        assert array("I", result.to_bytes()).tolist() == [
+            value for row in expected for value in row
+        ]

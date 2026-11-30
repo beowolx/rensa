@@ -182,8 +182,16 @@ impl RMinHash {
     num_perm: usize,
     seed: u64,
   ) -> PyResult<RMinHashDigestMatrix> {
+    enum FlatBufferRead {
+      Direct(RMinHashDigestMatrix),
+      Snapshot(Vec<u64>),
+    }
+
     let offsets = Self::parse_row_offsets(row_offsets)?;
-    let values = if let Ok(buffer) = PyBuffer::<u64>::get(token_hashes) {
+    let from_buffer = |object: &Bound<'_, PyAny>| {
+      let Ok(buffer) = PyBuffer::<u64>::get(object) else {
+        return Ok(None);
+      };
       if !buffer.is_c_contiguous() || !buffer_has_native_byte_order(&buffer) {
         return Err(PyTypeError::new_err(PREHASHED_TOKEN_TYPE_ERROR));
       }
@@ -192,18 +200,33 @@ impl RMinHash {
         && DigestBuildConfig::from_env().max_perm_cache_hashes == 0
       {
         return Self::build_digest_matrix_from_flat_buffer(
-          token_hashes.py(),
+          object.py(),
           &buffer,
           &offsets,
           num_perm,
           seed,
-        );
+        )
+        .map(|matrix| Some(FlatBufferRead::Direct(matrix)));
       }
-      buffer.to_vec(token_hashes.py())?
-    } else {
-      let mut values = Vec::new();
-      extend_prehashed_token_values_from_iterable(token_hashes, &mut values)?;
-      values
+      buffer
+        .to_vec(object.py())
+        .map(|values| Some(FlatBufferRead::Snapshot(values)))
+    };
+    #[cfg(PyPy)]
+    let matrix =
+      crate::py_input::with_pypy_buffer_view(token_hashes, from_buffer)?
+        .flatten();
+    #[cfg(not(PyPy))]
+    let matrix = from_buffer(token_hashes)?;
+
+    let values = match matrix {
+      Some(FlatBufferRead::Direct(matrix)) => return Ok(matrix),
+      Some(FlatBufferRead::Snapshot(values)) => values,
+      None => {
+        let mut values = Vec::new();
+        extend_prehashed_token_values_from_iterable(token_hashes, &mut values)?;
+        values
+      }
     };
     Self::build_digest_matrix_from_flat_token_hashes(
       &values, &offsets, num_perm, seed,
@@ -431,7 +454,10 @@ impl RMinHash {
     num_perm: usize,
     permutations: &[(u64, u64)],
     permutations_soa: &PermutationSoA,
-    document_hasher: fn(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
+    mut document_hasher: impl FnMut(
+      &Bound<'_, PyAny>,
+      &mut Vec<u64>,
+    ) -> PyResult<()>,
   ) -> PyResult<RMinHashDigestMatrix>
   where
     I: Iterator<Item = Bound<'py, PyAny>>,
@@ -621,7 +647,10 @@ impl RMinHash {
     num_perm: usize,
     permutations: &[(u64, u64)],
     permutations_soa: &PermutationSoA,
-    document_hasher: fn(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
+    mut document_hasher: impl FnMut(
+      &Bound<'_, PyAny>,
+      &mut Vec<u64>,
+    ) -> PyResult<()>,
   ) -> PyResult<RMinHashDigestMatrix> {
     Self::validate_num_perm(num_perm)?;
     let config = DigestBuildConfig::from_env();
@@ -698,7 +727,7 @@ impl RMinHash {
     token_sets: &Bound<'_, PyAny>,
     num_perm: usize,
     seed: u64,
-    document_hasher: fn(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
+    document_hasher: impl FnMut(&Bound<'_, PyAny>, &mut Vec<u64>) -> PyResult<()>,
   ) -> PyResult<RMinHashDigestMatrix> {
     let shared = crate::rminhash::shared_permutations(num_perm, seed);
     let permutations = shared.pairs;

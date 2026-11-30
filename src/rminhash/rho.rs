@@ -24,9 +24,10 @@ use crate::rminhash::{
 };
 use crate::simd::dispatch::{apply_hash_batch_to_values, PermutationSoA};
 use crate::utils::{calculate_hash_fast, MidpointSampler};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::types::{PyList, PyListMethods};
 use rayon::prelude::*;
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
@@ -1119,6 +1120,10 @@ impl RMinHash {
       Vec::with_capacity(sparse_verify_capacity);
     let mut sparse_verify_active = Vec::with_capacity(capacity);
 
+    let outer_list = token_sets
+      .cast::<PyList>()
+      .ok()
+      .map(|list| (list, list.len()));
     Self::for_each_document(token_sets, |document| {
       let row_start = matrix_data.len();
       matrix_data.resize(row_start + num_perm, EMPTY_BUCKET);
@@ -1137,6 +1142,13 @@ impl RMinHash {
         &mut token_hashes,
         row_token_budget,
       )?;
+      // The raw fallback checks for a list resized by an exporter. Streaming
+      // uses a Python iterator and must reject the same missing input rows.
+      if outer_list.is_some_and(|(list, len)| list.len() != len) {
+        return Err(PyIndexError::new_err(
+          "document list changed size during hashing",
+        ));
+      }
       let row_source_token_count =
         source_token_count.unwrap_or(token_hashes.len());
       let row_probes =
