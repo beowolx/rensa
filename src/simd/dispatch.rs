@@ -49,6 +49,32 @@ impl Avx512Mixer {
     }
   }
 
+  #[cfg(target_arch = "x86_64")]
+  #[inline]
+  #[allow(clippy::unused_self)]
+  pub fn mix_block(self, input: &[u64; 128], seed: u64, out: &mut [u64; 128]) {
+    // SAFETY: F/DQ is established and the input supplies all 128 values.
+    unsafe {
+      crate::simd::x86::splitmix_block_avx512(input.as_ptr(), seed, out);
+    };
+  }
+
+  #[cfg(target_arch = "x86_64")]
+  #[inline]
+  #[allow(clippy::unused_self)]
+  pub fn mix_cells_block(
+    self,
+    input: &[pyo3::buffer::ReadOnlyCell<u64>; 128],
+    seed: u64,
+    out: &mut [u64; 128],
+  ) {
+    // SAFETY: F/DQ is established and the transparent cell array supplies all
+    // 128 values without requiring shared u64 references.
+    unsafe {
+      crate::simd::x86::splitmix_block_avx512(input.as_ptr().cast(), seed, out);
+    };
+  }
+
   #[inline]
   #[allow(clippy::unused_self)]
   #[cfg(target_arch = "x86")]

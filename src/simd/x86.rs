@@ -51,6 +51,50 @@ pub(super) unsafe fn splitmix64x8_avx512(
   }
 }
 
+/// Mix a full block, reusing the same constants across all vector loads.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) unsafe fn splitmix_block_avx512(
+  input: *const u64,
+  seed: u64,
+  out: &mut [u64; 128],
+) {
+  // SAFETY: caller proves AVX-512F/DQ and 128 readable inputs; the output
+  // array has space for all 16 vectors.
+  unsafe {
+    core::arch::asm!(
+      "vpbroadcastq zmm2, [{seed}]",
+      "vpbroadcastq zmm3, [{constants}]",
+      "vpbroadcastq zmm4, [{constants} + 8]",
+      "vpbroadcastq zmm5, [{constants} + 16]",
+      "xor {offset:e}, {offset:e}",
+      "2:",
+      "vmovdqu64 zmm0, [{input} + {offset}]",
+      "vpxorq zmm0, zmm0, zmm2",
+      "vpaddq zmm0, zmm0, zmm3",
+      "vpsrlq zmm1, zmm0, 30",
+      "vpxorq zmm0, zmm0, zmm1",
+      "vpmullq zmm0, zmm0, zmm4",
+      "vpsrlq zmm1, zmm0, 27",
+      "vpxorq zmm0, zmm0, zmm1",
+      "vpmullq zmm0, zmm0, zmm5",
+      "vpsrlq zmm1, zmm0, 31",
+      "vpxorq zmm0, zmm0, zmm1",
+      "vmovdqu64 [{out} + {offset}], zmm0",
+      "add {offset}, 64",
+      "cmp {offset}, 1024",
+      "jne 2b",
+      seed = in(reg) &raw const seed,
+      constants = in(reg) SPLITMIX_CONSTANTS.as_ptr(),
+      input = in(reg) input,
+      out = in(reg) out.as_mut_ptr(),
+      offset = out(reg) _,
+      out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _, out("zmm4") _, out("zmm5") _,
+      options(nostack),
+    );
+  }
+}
+
 /// Returns surviving lane positions, writing all mixed values to output only
 /// when at least one rank is below the supplied bound.
 #[inline]
@@ -343,6 +387,26 @@ mod tests {
         let actual = unsafe { splitmix64x8_avx512(input.as_ptr(), seed) };
         assert_eq!(actual, expected);
       }
+    }
+  }
+
+  #[test]
+  #[cfg(target_arch = "x86_64")]
+  fn avx512_bulk_mixer_matches_scalar() {
+    if !std::arch::is_x86_feature_detected!("avx512f")
+      || !std::arch::is_x86_feature_detected!("avx512dq")
+    {
+      return;
+    }
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+    for seed in [0, 1, 42, u64::MAX] {
+      let input = std::array::from_fn(|_| rng.next_u64());
+      let mut actual = [0; 128];
+      // SAFETY: F/DQ were detected and all 128 input values are initialized.
+      unsafe {
+        super::splitmix_block_avx512(input.as_ptr(), seed, &mut actual);
+      };
+      assert_eq!(actual, input.map(|value| scalar(value, seed)));
     }
   }
 
