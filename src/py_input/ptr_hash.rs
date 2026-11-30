@@ -1,4 +1,4 @@
-use crate::py_input::buffer::{has_buffer_protocol, hash_buffer_like};
+use crate::py_input::buffer::try_hash_buffer_like;
 use crate::py_input::convert::py_err_to_type_error;
 use crate::py_input::unicode_fast::compact_ascii_bytes;
 use crate::utils::calculate_hash_fast;
@@ -96,11 +96,8 @@ pub fn hash_token_ptr(
     if ffi::PyByteArray_Check(object_ptr) != 0 {
       return hash_bytearray_ptr(py, object_ptr);
     }
-    if ffi::PyMemoryView_Check(object_ptr) != 0 {
-      return hash_buffer_like(&item);
-    }
-    if has_buffer_protocol(&item) {
-      return hash_buffer_like(&item);
+    if let Some(hash) = try_hash_buffer_like(&item)? {
+      return Ok(hash);
     }
   }
   Err(py_err_to_type_error(crate::py_input::TOKEN_TYPE_ERROR))
@@ -119,11 +116,8 @@ pub fn hash_byte_token_ptr(
     if ffi::PyByteArray_Check(object_ptr) != 0 {
       return hash_bytearray_ptr(py, object_ptr);
     }
-    if ffi::PyMemoryView_Check(object_ptr) != 0 {
-      return hash_buffer_like(&item);
-    }
-    if has_buffer_protocol(&item) {
-      return hash_buffer_like(&item);
+    if let Some(hash) = try_hash_buffer_like(&item)? {
+      return Ok(hash);
     }
   }
   Err(py_err_to_type_error(crate::py_input::BYTE_TOKEN_TYPE_ERROR))

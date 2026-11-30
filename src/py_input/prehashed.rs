@@ -22,6 +22,22 @@ pub fn try_extend_prehashed_u64_buffer(
   document: &Bound<'_, PyAny>,
   output: &mut Vec<u64>,
 ) -> PyResult<bool> {
+  #[cfg(PyPy)]
+  return Ok(
+    super::buffer::with_pypy_buffer_view(document, |view| {
+      extend_prehashed_u64_buffer(view, output)
+    })?
+    .unwrap_or(false),
+  );
+
+  #[cfg(not(PyPy))]
+  extend_prehashed_u64_buffer(document, output)
+}
+
+fn extend_prehashed_u64_buffer(
+  document: &Bound<'_, PyAny>,
+  output: &mut Vec<u64>,
+) -> PyResult<bool> {
   let Ok(buffer) = PyBuffer::<u64>::get(document) else {
     return Ok(false);
   };

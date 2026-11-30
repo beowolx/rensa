@@ -192,7 +192,10 @@ unsafe fn collect_words_avx2(
   bytes: &[u8],
   words: &mut Vec<(usize, usize)>,
 ) -> bool {
-  use std::arch::x86_64::*;
+  use std::arch::x86_64::{
+    _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_min_epu8,
+    _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8, _mm256_sub_epi8,
+  };
   let mut abnormal = false;
   let mut start = 0;
   let mut previous_end = 0;
